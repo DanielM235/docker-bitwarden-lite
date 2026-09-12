@@ -31,13 +31,14 @@ Variables for tracking and managing configuration versions.
 ### BW_VERSION
 - **Description**: Bitwarden Lite Docker image version to use
 - **Required**: No
-- **Default**: `latest`
-- **Example**: `latest`, `v2025.12.0`, `v2025.11.0`
+- **Default**: `v2026.8.1` (template default; pin in production)
+- **Example**: `v2026.8.1`, `v2026.7.0`
 - **Notes**: 
-  - Use `latest` for automatic updates to the newest version
-  - Pin to a specific version (e.g., `v2025.12.0`) for stability and controlled updates
+  - **Pin a specific version** in production (e.g. `v2026.8.1`); do not use `latest`
+  - Database migrations run automatically when the Admin service starts - no separate migration step is required
+  - Use `scripts/update.sh` for safe, verified updates
   - Check available versions at: https://github.com/bitwarden/self-host/releases
-  - Latest stable release: **v2025.12.0** (as of December 16, 2025)
+  - Latest stable release: **v2026.8.1** (as of September 2026)
 
 ---
 

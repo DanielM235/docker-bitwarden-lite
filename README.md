@@ -180,15 +180,19 @@ docker compose down
 ```
 
 ### Update Bitwarden
-1. Backup your data (see Backup section)
-2. Pull the latest image:
-   ```bash
-   docker compose pull
-   ```
-3. Recreate containers:
-   ```bash
-   docker compose up -d
-   ```
+
+Use the update script, which backs up, pulls, recreates the container, and
+**verifies that database migrations completed**:
+
+```bash
+./scripts/update.sh              # backup + update + verify
+./scripts/update.sh --no-backup  # skip the pre-update backup
+```
+
+Database migrations run automatically when the Admin service starts
+(`BW_ENABLE_ADMIN=true` — always keep it enabled). For details on how
+updates and migrations work, how to verify them, how to roll back, and how
+to interpret common log messages, see [docs/updates.md](docs/updates.md).
 
 ### Backup
 
