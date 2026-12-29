@@ -19,7 +19,8 @@ This Docker Compose configuration is designed to run on **Debian 12** with **ngi
 - ✅ Environment-based configuration (.env file)
 - ✅ Support for multiple database backends
 - ✅ Designed for nginx reverse proxy
-- ✅ Security best practices
+- ✅ Built-in automatic backups (Bitwarden Lite 2026.10.1+)
+- ✅ Security hardening (loopback port binding, `no-new-privileges`, tmpfs, bounded logs, Cosign verification in the update script)
 - ✅ Resource limits and health checks
 - ✅ Easy backup and maintenance
 
@@ -27,10 +28,10 @@ This Docker Compose configuration is designed to run on **Debian 12** with **ngi
 
 ### System Requirements
 - **OS**: Debian 12 (or compatible Linux distribution)
-- **RAM**: Minimum 200 MB for Bitwarden container
+- **RAM**: At least 1 GB for the Bitwarden container (2 GB recommended with large attachments or PostgreSQL on the same host); 512 MB causes OOM kills in 2026.11.x
 - **Storage**: Minimum 1 GB
 - **Docker Engine**: Version 26+
-- **nginx**: Installed and configured on the host
+- **nginx**: Installed and configured on the host, **patched** for HTTP/2 CVE-2026-123007 / CVE-2026-123633 (fixed in nginx ≥ 1.30.7 stable or ≥ 1.31.9 mainline; check `nginx -v` and Debian security updates)
 
 ### Installation IDs
 Before deployment, obtain your Bitwarden Installation ID and Key:
@@ -66,7 +67,7 @@ nano .env
 
 ### 3. Choose Your Database
 
-This configuration defaults to **SQLite** (simplest option). For other databases, see the database configuration section below.
+This configuration defaults to **PostgreSQL** (recommended for production; the `postgres` service is included and started by `docker compose up`). For SQLite or MariaDB, see the database configuration section below and adjust `docker-compose.yml` accordingly.
 
 ### 4. Start the Stack
 
@@ -88,18 +89,24 @@ server {
 }
 
 server {
+    # HTTP/2 is enabled by the `http2` parameter below. Ensure nginx is patched
+    # for CVE-2026-123007 / CVE-2026-123633 (>= 1.30.7 or >= 1.31.9), or remove
+    # `http2` until it is.
     listen 443 ssl http2;
     server_name vault.example.com;
+
+    server_tokens off;
 
     # SSL certificates (managed by certbot or manual)
     ssl_certificate /etc/letsencrypt/live/vault.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/vault.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
 
-    # Security headers
+    # Security headers (SAMEORIGIN is required by WebAuthn/SSO connector iframes)
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-    add_header X-Frame-Options DENY;
+    add_header X-Frame-Options SAMEORIGIN;
     add_header X-Content-Type-Options nosniff;
-    add_header X-XSS-Protection "1; mode=block";
+    add_header Referrer-Policy same-origin;
 
     # Proxy settings
     location / {
@@ -115,10 +122,15 @@ server {
         proxy_set_header Connection "upgrade";
     }
 
-    # Client max body size (for attachments)
-    client_max_body_size 100M;
+    # Client max body size (for attachments; Lite accepts up to 505M internally)
+    client_max_body_size 505M;
 }
 ```
+
+> The container port is bound to `127.0.0.1` by default (`BW_BIND_ADDRESS`), so
+> the `proxy_pass http://127.0.0.1:8080` above works for a host nginx. If nginx
+> runs in another container or on another host, set `BW_BIND_ADDRESS=0.0.0.0`
+> and protect the port with a firewall/TLS.
 
 Reload nginx:
 ```bash
@@ -132,35 +144,53 @@ Navigate to `https://vault.example.com` and create your account.
 
 ## Database Configuration
 
-### SQLite (Default)
-Simple, file-based database. No additional configuration needed.
-
-**Pros**: Easy setup, no separate database service
-**Cons**: Not ideal for high-concurrency scenarios
-
-### PostgreSQL (Recommended for Production)
+### PostgreSQL (Default, Recommended for Production)
 ```env
 BW_DB_PROVIDER=postgresql
 BW_DB_SERVER=postgres
 BW_DB_DATABASE=bitwarden_vault
 BW_DB_USERNAME=bitwarden
-BW_DB_PASSWORD=your_strong_password_here
+BW_DB_PASSWORD=your_strong_random_password_here
 BW_DB_PORT=5432
+POSTGRES_VERSION=16.16-alpine
 ```
 
-Uncomment the PostgreSQL service in `docker-compose.yml`.
+The `postgres` service is included and enabled by default. `BW_DB_PASSWORD`
+is mapped to `POSTGRES_PASSWORD`; there is no separate duplicate variable.
+`16.16-alpine` is the latest 16.x patch and safe for existing 16.x volumes.
+Bitwarden Lite 2026.11.3 supports PostgreSQL up to 18 (not 19); a 16 → 17/18
+major upgrade requires a dump/restore migration — see
+[docs/updates.md](docs/updates.md#11-postgresql-major-upgrade-path-16-to-18).
 
-### MySQL/MariaDB
+### SQLite (Alternative)
+Simple, file-based database. No additional database configuration needed.
+
+**Pros**: Easy setup, no separate database service
+**Cons**: Not ideal for high-concurrency scenarios
+
+Set `BW_DB_PROVIDER=sqlite`. The `postgres` service in `docker-compose.yml` is
+still defined (and `bitwarden` depends on it); remove it via a local override
+if you do not want an unused database container.
+
+### MariaDB (Optional)
 ```env
 BW_DB_PROVIDER=mysql
-BW_DB_SERVER=mysql
+BW_DB_SERVER=mariadb
 BW_DB_DATABASE=bitwarden_vault
 BW_DB_USERNAME=bitwarden
-BW_DB_PASSWORD=your_strong_password_here
+BW_DB_PASSWORD=your_strong_random_password_here
 BW_DB_PORT=3306
+MARIADB_VERSION=11.4.14
 ```
 
-Uncomment the MySQL service in `docker-compose.yml`.
+Uncomment the `mariadb` service in `docker-compose.yml` and point the
+`bitwarden` service's `depends_on` entry at `mariadb` (or remove the unused
+`postgres` service). MariaDB 11.4 LTS is
+used instead of stock MySQL 8/9 because Bitwarden Lite's built-in backups use
+`mariadb-dump`, which cannot authenticate to MySQL's `caching_sha2_password`.
+MariaDB 11.5+/12.x changed the default collation and can break upgraded
+databases ([bitwarden/server#7600](https://github.com/bitwarden/server/issues/7600));
+test any major bump with a dump/restore.
 
 ## Maintenance
 
@@ -181,85 +211,56 @@ docker compose down
 
 ### Update Bitwarden
 
-Use the update script, which backs up, pulls, recreates the container, and
-**verifies that database migrations completed**:
+Use the update script, which backs up, optionally verifies the Cosign
+signature, pulls, recreates the container, **verifies that database migrations
+completed**, and checks for the legacy identity-password / backup warnings:
 
 ```bash
-./scripts/update.sh              # backup + update + verify
+./scripts/update.sh              # backup + verify + update + checks
 ./scripts/update.sh --no-backup  # skip the pre-update backup
 ```
 
-Database migrations run automatically when the Admin service starts
-(`BW_ENABLE_ADMIN=true` — always keep it enabled). For details on how
-updates and migrations work, how to verify them, how to roll back, and how
-to interpret common log messages, see [docs/updates.md](docs/updates.md).
+For the 2026.8.1 → 2026.11.3 upgrade, set `BW_VERSION=2026.11.3` (no `v`
+prefix). Database migrations run automatically when the Admin service starts
+(`BW_ENABLE_ADMIN=true` — always keep it enabled). For details on how updates
+and migrations work, version-diff notes, required post-upgrade actions
+(identity certificate password rotation), rollback, and common log messages,
+see [docs/updates.md](docs/updates.md) and the
+`upgrade-bitwarden-lite` skill.
 
 ### Backup
 
-Refer to [docs/backups/README.md](docs/backups/README.md#L1-L85) for the consolidated backup and restore workflow (volumes, database dumps, scripts, verification, and security notes).
-
-#### Automatic Backup Script
-Create a backup script at `/opt/bitwarden-lite/backup.sh`:
+Bitwarden Lite **2026.10.1+** has built-in daily backups. They archive the
+database dump and `/etc/bitwarden` (including the `data-protection` key ring)
+to `/backups`, mapped to `${BW_BACKUP_PATH:-./backups}`:
 
 ```bash
-#!/bin/bash
-BACKUP_DIR="/opt/bitwarden-backups"
-DATE=$(date +%Y%m%d_%H%M%S)
-INSTANCE_NAME="bitwarden"
+# Manual backup now (run with the old image before an upgrade)
+docker compose exec --user bitwarden bitwarden /backup-db.sh
 
-mkdir -p "$BACKUP_DIR"
+# Check backup activity
+docker compose exec bitwarden tail -50 /var/log/bitwarden/backup.log
+docker compose exec bitwarden supervisorctl status backup
 
-# Backup volumes
-docker run --rm \
-  -v ${INSTANCE_NAME}_bitwarden-data:/data \
-  -v "$BACKUP_DIR":/backup \
-  alpine tar czf /backup/bitwarden_data_$DATE.tar.gz -C /data .
-
-# Backup database (if using PostgreSQL)
-# docker exec ${INSTANCE_NAME}-postgres pg_dump -U bitwarden bitwarden_vault > "$BACKUP_DIR/db_$DATE.sql"
-
-# Keep only last 7 days of backups
-find "$BACKUP_DIR" -name "bitwarden_data_*.tar.gz" -mtime +7 -delete
-
-echo "Backup completed: $BACKUP_DIR/bitwarden_data_$DATE.tar.gz"
-```
-
-Make it executable and add to cron:
-```bash
-chmod +x /opt/bitwarden-lite/backup.sh
-# Add to cron: daily at 2 AM
-echo "0 2 * * * /opt/bitwarden-lite/backup.sh" | crontab -
-```
-
-#### Manual Backup
-```bash
-# Stop the containers
-docker compose down
-
-# Backup the data volume
-docker run --rm \
-  -v bitwarden_bitwarden-data:/data \
-  -v $(pwd):/backup \
-  alpine tar czf /backup/bitwarden_backup_$(date +%Y%m%d).tar.gz -C /data .
-
-# Restart
+# Restore (stop Bitwarden first; replaces database and config)
+docker compose stop bitwarden
+docker compose run --rm --no-deps --entrypoint /restore-db.sh bitwarden \
+  /backups/bitwarden-lite_<timestamp>.tar.gz --clean --yes
 docker compose up -d
 ```
 
-#### Restore from Backup
-```bash
-# Stop containers
-docker compose down
+> **Security:** backup archives contain the plaintext data-protection keys and
+> the encrypted vault database. Keep them mode `600`, store them off the
+> Docker volumes, and encrypt off-site copies. Archives and `BW_BACKUP_PATH`
+> are owned by `PUID:PGID` (any custom numeric UID/GID from `.env` is honored;
+> 911 is only the unset default). On installs first started before
+> 2026.11.3, rotate the legacy `identity.pfx` password after upgrading (see
+> [docs/updates.md](docs/updates.md#10-identity-certificate-password-rotation)).
 
-# Restore data
-docker run --rm \
-  -v bitwarden_bitwarden-data:/data \
-  -v $(pwd):/backup \
-  alpine sh -c "cd /data && tar xzf /backup/bitwarden_backup_YYYYMMDD.tar.gz"
-
-# Restart
-docker compose up -d
-```
+`scripts/backup.sh` and `scripts/restore.sh` remain available for the legacy
+volume-archive + SQL-dump workflow. Full procedures, off-site sync options
+(rsync/rclone/restic), verification and security notes are in
+[docs/backups/README.md](docs/backups/README.md).
 
 ## Troubleshooting
 
@@ -281,11 +282,13 @@ docker compose config
 3. Review nginx error logs: `sudo tail -f /var/log/nginx/error.log`
 
 ### High memory usage
-Adjust memory limits in `docker-compose.yml`:
-```yaml
-services:
-  bitwarden:
-    mem_limit: 512m  # Adjust as needed (minimum 200m)
+Bitwarden Lite 2026.11.x uses ~650 MiB anonymous RAM and peaks around 870 MiB
+during startup/migration, so the default is now `1g`. If the container was
+OOM-killed (`docker inspect <container> --format '{{.State.OOMKilled}}'`) or
+you use large attachments, raise `BW_MEMORY_LIMIT` (and `DB_MEMORY_LIMIT` for
+the database) in `.env`:
+```env
+BW_MEMORY_LIMIT=2g
 ```
 
 ### Database connection errors
@@ -295,12 +298,15 @@ services:
 
 ## Security Considerations
 
-1. **Always use HTTPS** - Configure SSL/TLS on nginx
-2. **Strong passwords** - Use minimum 32 characters for database passwords
-3. **Regular updates** - Keep Bitwarden and Docker updated
-4. **Firewall rules** - Only expose nginx ports (80/443) to the internet
-5. **Backup encryption** - Encrypt backups if stored off-site
-6. **Two-factor authentication** - Enable 2FA for all accounts
+1. **Always use HTTPS** - Configure SSL/TLS on nginx and keep nginx patched (CVE-2026-123007/123633)
+2. **Strong passwords** - Use minimum 32 random characters (e.g. `openssl rand -hex 32`); protect `.env` with `chmod 600`
+3. **Regular updates** - Keep Bitwarden, Docker and ancillary images updated; follow the `upgrade-bitwarden-lite` skill and verify image signatures with Cosign
+4. **Firewall rules** - Only expose nginx ports (80/443) to the internet; keep `BW_BIND_ADDRESS=127.0.0.1`
+5. **Identity certificate password** - Installations first started before 2026.11.3 must rotate the legacy `default_cert_password` (see [docs/updates.md](docs/updates.md))
+6. **Backup encryption** - Built-in backup archives contain plaintext data-protection keys; keep mode `600`, store off-volume, encrypt off-site copies
+7. **Disable registration** - Set `globalSettings__disableUserRegistration=true` after creating your account
+8. **Two-factor authentication** - Enable 2FA for all accounts
+9. **Least privilege** - Container hardening (`no-new-privileges`, `tmpfs`) is enabled by default; see `docs/updates.md` for the optional rootless + read-only profile
 
 ## Advanced Configuration
 
@@ -340,8 +346,11 @@ BW_PORT_HTTP=8081
 - [Official Bitwarden Lite Documentation](https://bitwarden.com/help/install-and-deploy-lite/)
 - [Bitwarden Community](https://community.bitwarden.com/)
 - [Docker Compose Documentation](https://docs.docker.com/compose/)
-- [Bitwarden GitHub](https://github.com/bitwarden/self-host)
+- [Bitwarden Self-Host GitHub](https://github.com/bitwarden/self-host)
+- [Bitwarden Self-Host Releases](https://github.com/bitwarden/self-host/releases)
 - [Bitwarden Lite Container Versions](https://github.com/bitwarden/self-host/pkgs/container/lite/versions?filters%5Bversion_type%5D=tagged&page=1)
+- [Updates, version diff notes and migrations](docs/updates.md)
+- [Backup and restore procedures](docs/backups/README.md)
 
 ## License
 

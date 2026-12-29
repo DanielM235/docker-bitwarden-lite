@@ -100,7 +100,7 @@ This project provides a Docker Compose configuration for self-hosting Bitwarden 
 ### Container Configuration
 
 1. **Resource Limits**
-   - Set memory limits (minimum 200MB for Bitwarden)
+   - Set memory limits (minimum 1GB for Bitwarden Lite 2026.11.x; 512MB causes OOM kills)
    - Configure CPU limits if needed
    - Document minimum requirements
 
@@ -177,19 +177,26 @@ When generating or modifying code for this project:
 1. **Image Reference**
    - Use official image: `ghcr.io/bitwarden/lite`
    - Pin to specific version tag when possible
+   - Pinned version tags have **no `v` prefix** (`2026.11.3`); GitHub release tags are `v2026.11.3`
    - Document version compatibility
 
-2. **Required Environment Variables**
+2. **Upgrade Procedure**
+   - Follow `.github/skills/upgrade-bitwarden-lite/SKILL.md` for every version bump
+   - Check breaking changes, environment variables, major version jumps, ancillary services, and security fixes before bumping
+   - Record version-diff details in `docs/updates.md` and `CHANGELOG.md`
+
+3. **Required Environment Variables**
    - BW_DOMAIN: Domain where Bitwarden will be accessed
    - BW_INSTALLATION_ID: From https://bitwarden.com/host/
    - BW_INSTALLATION_KEY: From https://bitwarden.com/host/
    - Database configuration variables (provider-specific)
 
-3. **Volume Mounts**
+4. **Volume Mounts**
    - Minimum: `/etc/bitwarden` for configuration and data
-   - Optional: Separate volumes for backups
+   - Built-in automatic backups (2026.10.1+): host path bind-mounted at `/backups` (`BW_BACKUP_PATH`, default `./backups`)
+   - Logs: named volume mounted at `/var/log/bitwarden`
 
-4. **Service Architecture**
+5. **Service Architecture**
    - Enable/disable services via environment variables
    - Consider resource usage when enabling optional services
    - Document implications of enabling/disabling services

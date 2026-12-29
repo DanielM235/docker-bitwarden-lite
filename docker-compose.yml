@@ -12,34 +12,74 @@ services:
   # BITWARDEN SERVICE
   # ============================================
   bitwarden:
-    image: ghcr.io/bitwarden/lite:${BW_VERSION:-latest}
+    # GHCR image tags do NOT have a 'v' prefix (e.g. 2026.11.3, not v2026.11.3)
+    image: ghcr.io/bitwarden/lite:${BW_VERSION:-2026.11.3}
     container_name: ${INSTANCE_NAME}-bitwarden-prod
-    restart: unless-stopped
+    # Match container_name so logs, monitoring and network debugging clearly
+    # identify the instance, and keep the hostname stable across re-creation
+    # instead of a random container ID (internal discovery uses the service name).
+    hostname: ${INSTANCE_NAME}-bitwarden-prod
+    restart: ${RESTART_POLICY:-unless-stopped}
     
     # Environment variables from .env file
     env_file:
       - .env
+
+    environment:
+      # Recorded in built-in backup manifests; keep in sync with the image tag
+      BACKUP_LITE_TAG: ${BW_VERSION:-2026.11.3}
+      # Runtime UID/GID used by the root entrypoint to chown /etc/bitwarden,
+      # /var/log/bitwarden, /tmp/bitwarden and /backups to this owner before
+      # dropping privileges. Any numeric UID/GID is accepted; default is 911.
+      PUID: ${PUID:-911}
+      PGID: ${PGID:-911}
     
-    # Port mapping for nginx reverse proxy
-    # Only expose HTTP port to localhost (127.0.0.1)
+    # Port mapping for nginx reverse proxy.
+    # Bound to loopback by default (BW_BIND_ADDRESS=127.0.0.1) so the plain
+    # HTTP port is not reachable from other hosts; host nginx proxies to it.
     ports:
-      - "${BW_PORT_HTTP:-8491}:${BW_PORT_HTTP:-80}"
+      - "${BW_BIND_ADDRESS:-127.0.0.1}:${BW_PORT_HTTP:-8080}:${BW_PORT_HTTP:-8080}"
     
-    # Persistent data volume
+    # Persistent volumes
     volumes:
       - bitwarden-data:/etc/bitwarden
+      - bitwarden-logs:/var/log/bitwarden
+      # Host path (not a named volume) so backups survive `docker compose down -v`.
+      # Created automatically if missing and recursively chowned to PUID:PGID
+      # by the root entrypoint (custom PUID/PGID from .env are honored).
+      - "${BW_BACKUP_PATH:-./backups}:/backups"
+
+    # Writable /tmp is required by nginx and the runtime; mount it as tmpfs.
+    # Note: tmpfs memory counts against the container memory limit.
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=${BW_TMPFS_SIZE:-768m}
+
+    # Prevent privilege escalation inside the container
+    security_opt:
+      - no-new-privileges:true
     
-    # Resource limits (minimum 200MB required)
-    mem_limit: ${BW_MEMORY_LIMIT:-512m}
-    memswap_limit: ${BW_MEMORY_LIMIT:-512m}
+    # Resource limits. Bitwarden Lite 2026.11.x runs several .NET services in
+    # one container: ~650 MiB anon RAM and ~870 MiB peak were measured during
+    # startup/migration. A 512m limit causes OOM kills of the Admin service
+    # (which can look like a stuck migration); keep at least 1g and raise it
+    # for large attachments because /tmp tmpfs counts against this limit.
+    mem_limit: ${BW_MEMORY_LIMIT:-1g}
+    memswap_limit: ${BW_MEMORY_LIMIT:-1g}
+
+    # Bounded container logs
+    logging:
+      driver: ${LOG_DRIVER:-json-file}
+      options:
+        max-size: ${LOG_MAX_SIZE:-10m}
+        max-file: "${LOG_MAX_FILE:-5}"
     
     # Health check
     healthcheck:
-     test: ["CMD", "curl", "-f", "http://localhost:${BW_PORT_HTTP:-8080}/alive"]
-     interval: 30s
-     timeout: 10s
-     retries: 3
-     start_period: 60s
+      test: ["CMD", "curl", "-f", "http://localhost:${BW_PORT_HTTP:-8080}/alive"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     
     # Network configuration
     networks:
@@ -54,25 +94,40 @@ services:
   # POSTGRESQL SERVICE
   # ============================================
   postgres:
-    image: postgres:${POSTGRES_VERSION:-16-alpine}
+    # Keep the major version aligned with the existing data volume:
+    # 16 -> 17/18 is a major upgrade requiring dump/restore (see docs/updates.md).
+    # PostgreSQL 19 is NOT supported by Bitwarden Lite 2026.11.3 backups.
+    image: postgres:${POSTGRES_VERSION:-16.16-alpine}
     container_name: ${INSTANCE_NAME}-postgres
-    restart: unless-stopped
+    hostname: ${INSTANCE_NAME}-postgres
+    restart: ${RESTART_POLICY:-unless-stopped}
     
     environment:
       POSTGRES_DB: ${BW_DB_DATABASE:-bitwarden_vault}
       POSTGRES_USER: ${BW_DB_USERNAME:-bitwarden}
+      # Single source of truth: Bitwarden Lite uses the same BW_DB_PASSWORD
       POSTGRES_PASSWORD: ${BW_DB_PASSWORD}
-      POSTGRES_ROOT_PASSWORD: ${POSTGRES_ROOT_PASSWORD}
-      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+      POSTGRES_INITDB_ARGS: "${POSTGRES_INITDB_ARGS:---encoding=UTF8 --locale=C}"
     
     volumes:
+      # NOTE: PostgreSQL 18+ official images use PGDATA=/var/lib/postgresql/<major>/docker
+      # and mount /var/lib/postgresql; adjust when migrating (see docs/updates.md).
       - postgres-data:/var/lib/postgresql/data
+
+    security_opt:
+      - no-new-privileges:true
     
     mem_limit: ${DB_MEMORY_LIMIT:-256m}
     memswap_limit: ${DB_MEMORY_LIMIT:-256m}
+
+    logging:
+      driver: ${LOG_DRIVER:-json-file}
+      options:
+        max-size: ${LOG_MAX_SIZE:-10m}
+        max-file: "${LOG_MAX_FILE:-5}"
     
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${BW_DB_USERNAME:-bitwarden}"]
+      test: ["CMD", "pg_isready", "-U", "${BW_DB_USERNAME:-bitwarden}", "-d", "${BW_DB_DATABASE:-bitwarden_vault}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -82,37 +137,46 @@ services:
       - bitwarden-network
 
   # ============================================
-  # MYSQL/MARIADB SERVICE (Optional)
+  # MARIADB SERVICE (Optional)
   # ============================================
-  # Uncomment this service if using MySQL/MariaDB
-  # Remember to set BW_DB_PROVIDER=mysql in .env
-  
-  # mysql:
-  #   image: mysql:${MYSQL_VERSION:-8.0}
-  #   container_name: ${INSTANCE_NAME}-mysql
-  #   restart: unless-stopped
-  #   
+  # Uncomment this service and set BW_DB_PROVIDER=mysql in .env.
+  # MariaDB is used instead of stock MySQL because Bitwarden Lite's built-in
+  # backups (2026.10.1+) use mariadb-dump, which cannot authenticate to MySQL
+  # 8/9's caching_sha2_password default.
+  #
+  # MariaDB 11.4 LTS avoids the default collation change in 11.5+/12.x
+  # (utf8mb4_uca1400_ai_ci) that can break upgraded databases
+  # (bitwarden/server#7600). Test any major bump with a dump/restore first.
+  #
+  # mariadb:
+  #   image: mariadb:${MARIADB_VERSION:-11.4.14}
+  #   container_name: ${INSTANCE_NAME}-mariadb
+  #   hostname: ${INSTANCE_NAME}-mariadb
+  #   restart: ${RESTART_POLICY:-unless-stopped}
+  #
   #   environment:
-  #     MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-  #     MYSQL_DATABASE: ${BW_DB_DATABASE:-bitwarden_vault}
-  #     MYSQL_USER: ${BW_DB_USERNAME:-bitwarden}
-  #     MYSQL_PASSWORD: ${BW_DB_PASSWORD}
-  #   
-  #   command: --default-authentication-plugin=mysql_native_password --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
-  #   
+  #     MARIADB_DATABASE: ${BW_DB_DATABASE:-bitwarden_vault}
+  #     MARIADB_USER: ${BW_DB_USERNAME:-bitwarden}
+  #     MARIADB_PASSWORD: ${BW_DB_PASSWORD}
+  #     # No static root password: generated and discarded (or read from logs)
+  #     MARIADB_RANDOM_ROOT_PASSWORD: "true"
+  #
   #   volumes:
-  #     - mysql-data:/var/lib/mysql
-  #   
+  #     - mariadb-data:/var/lib/mysql
+  #
+  #   security_opt:
+  #     - no-new-privileges:true
+  #
   #   mem_limit: ${DB_MEMORY_LIMIT:-256m}
   #   memswap_limit: ${DB_MEMORY_LIMIT:-256m}
-  #   
+  #
   #   healthcheck:
-  #     test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "${BW_DB_USERNAME:-bitwarden}", "-p${BW_DB_PASSWORD}"]
+  #     test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
   #     interval: 10s
   #     timeout: 5s
   #     retries: 5
   #     start_period: 30s
-  #   
+  #
   #   networks:
   #     - bitwarden-network
 
@@ -131,9 +195,14 @@ networks:
 # VOLUMES
 # ============================================
 volumes:
-  # Bitwarden data volume (configuration and SQLite database if used)
+  # Bitwarden data volume (configuration, attachments and SQLite database if used)
   bitwarden-data:
     name: ${INSTANCE_NAME}-bitwarden-data
+    driver: local
+
+  # Bitwarden logs volume (admin/api/nginx/backup logs)
+  bitwarden-logs:
+    name: ${INSTANCE_NAME}-bitwarden-logs
     driver: local
   
   # PostgreSQL data volume
@@ -141,7 +210,7 @@ volumes:
     name: ${INSTANCE_NAME}-bitwarden-postgres-data
     driver: local
   
-  # MySQL data volume (uncomment if using MySQL)
-  # mysql-data:
-  #   name: ${INSTANCE_NAME}-mysql-data
+  # MariaDB data volume (uncomment if using MariaDB)
+  # mariadb-data:
+  #   name: ${INSTANCE_NAME}-mariadb-data
   #   driver: local

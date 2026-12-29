@@ -13,6 +13,7 @@
 #   ./restore.sh /opt/bitwarden-backups/bitwarden_data_20260201_020000.tar.gz /opt/bitwarden-backups/postgres_20260201_020000.sql.gz
 
 set -euo pipefail
+umask 077
 
 # ============================================
 # Configuration
@@ -21,22 +22,66 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 ENV_FILE="${PROJECT_DIR}/.env"
 
-# Load environment variables
+# Load only the settings this script needs from .env. Secrets stay in local
+# shell variables and mode-600 credential files, never in the process
+# environment or on a command line (shell-secrets rules).
+INSTANCE_NAME=""
+BW_DB_PROVIDER=""
+BW_DB_SERVER=""
+BW_DB_DATABASE=""
+BW_DB_USERNAME=""
+BW_DB_PASSWORD=""
+BW_DB_PORT=""
+BW_DB_FILE="/etc/bitwarden/vault.db"
+BW_PORT_HTTP="8080"
+POSTGRES_VERSION="16.16-alpine"
+MARIADB_VERSION="11.4.14"
+ALPINE_VERSION="3.25.1"
+
 if [[ -f "$ENV_FILE" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
-        # Skip empty lines and comments
         [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-        # Parse key=value
-        if [[ "$line" =~ ^[[:space:]]*([^=]+)=(.*)$ ]]; then
+        if [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
             key="${BASH_REMATCH[1]}"
             value="${BASH_REMATCH[2]}"
-            export "$key"="$value"
+            if [[ ${#value} -ge 2 ]]; then
+                if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+                    value="${value:1:${#value}-2}"
+                elif [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+                    value="${value:1:${#value}-2}"
+                fi
+            fi
+            case "$key" in
+                INSTANCE_NAME) INSTANCE_NAME="$value" ;;
+                BW_DB_PROVIDER) BW_DB_PROVIDER="$value" ;;
+                BW_DB_SERVER) BW_DB_SERVER="$value" ;;
+                BW_DB_DATABASE) BW_DB_DATABASE="$value" ;;
+                BW_DB_USERNAME) BW_DB_USERNAME="$value" ;;
+                BW_DB_PASSWORD) BW_DB_PASSWORD="$value" ;;
+                BW_DB_PORT) BW_DB_PORT="$value" ;;
+                BW_DB_FILE) BW_DB_FILE="$value" ;;
+                BW_PORT_HTTP) BW_PORT_HTTP="$value" ;;
+                POSTGRES_VERSION) POSTGRES_VERSION="$value" ;;
+                MARIADB_VERSION) MARIADB_VERSION="$value" ;;
+                ALPINE_VERSION) ALPINE_VERSION="$value" ;;
+            esac
         fi
     done < "$ENV_FILE"
 else
     echo "ERROR: .env file not found at $ENV_FILE"
     exit 1
 fi
+
+CRED_DIR=""
+cleanup() {
+    local status=$?
+    if [[ -n "$CRED_DIR" ]]; then
+        rm -rf "$CRED_DIR"
+    fi
+    unset BW_DB_PASSWORD
+    exit "$status"
+}
+trap cleanup EXIT
 
 # ============================================
 # Arguments
@@ -65,6 +110,7 @@ fi
 
 VOLUME_NAME="${INSTANCE_NAME}-bitwarden-data"
 NETWORK_NAME="${INSTANCE_NAME}-bitwarden-network"
+ALPINE_IMAGE="alpine:${ALPINE_VERSION}"
 
 echo "============================================"
 echo "Bitwarden Lite Restore"
@@ -99,7 +145,7 @@ echo "[2/4] Restoring data volume: $VOLUME_NAME"
 docker run --rm \
     -v "${VOLUME_NAME}":/data \
     -v "$(dirname "$DATA_ARCHIVE")":/backup:ro \
-    alpine sh -c "rm -rf /data/* /data/..?* /data/.[!.]* 2>/dev/null || true; tar xzf /backup/$(basename "$DATA_ARCHIVE") -C /data"
+    "$ALPINE_IMAGE" sh -c "rm -rf /data/* /data/..?* /data/.[!.]* 2>/dev/null || true; tar xzf /backup/$(basename "$DATA_ARCHIVE") -C /data"
 
 echo "       -> Data volume restored."
 
@@ -114,42 +160,70 @@ if [[ -n "$DB_DUMP" ]]; then
     echo "       Waiting for database to be ready..."
     sleep 10
 
+    CRED_DIR="$(mktemp -d)"
+    chmod 700 "$CRED_DIR"
+
     case "${BW_DB_PROVIDER}" in
         postgresql)
+            pgpass_pw="${BW_DB_PASSWORD//\\/\\\\}"
+            pgpass_pw="${pgpass_pw//:/\\:}"
+            printf '%s:%s:%s:%s:%s\n' \
+                "$BW_DB_SERVER" "${BW_DB_PORT:-5432}" "$BW_DB_DATABASE" \
+                "$BW_DB_USERNAME" "$pgpass_pw" > "${CRED_DIR}/pgpass"
+            chmod 600 "${CRED_DIR}/pgpass"
+            unset pgpass_pw
+            PG_ARGS=(--rm -i --user 0:0
+                --network "${NETWORK_NAME}"
+                -e PGPASSFILE=/run/bitwarden-credentials/pgpass
+                -v "${CRED_DIR}:/run/bitwarden-credentials:ro"
+                "postgres:${POSTGRES_VERSION}"
+                psql -h "${BW_DB_SERVER}" -p "${BW_DB_PORT:-5432}"
+                -U "${BW_DB_USERNAME}" -d "${BW_DB_DATABASE}"
+                -w -v ON_ERROR_STOP=1)
             if [[ "$DB_DUMP" == *.gz ]]; then
-                gunzip -c "$DB_DUMP" | docker run --rm -i \
-                    --network "${NETWORK_NAME}" \
-                    -e PGPASSWORD="${BW_DB_PASSWORD}" \
-                    postgres:${POSTGRES_VERSION:-16-alpine} \
-                    psql -h "${BW_DB_SERVER}" -U "${BW_DB_USERNAME}" -d "${BW_DB_DATABASE}"
+                gunzip -c "$DB_DUMP" | docker run "${PG_ARGS[@]}"
             else
-                docker run --rm -i \
-                    --network "${NETWORK_NAME}" \
-                    -e PGPASSWORD="${BW_DB_PASSWORD}" \
-                    -v "$(dirname "$DB_DUMP")":/backup:ro \
-                    postgres:${POSTGRES_VERSION:-16-alpine} \
-                    psql -h "${BW_DB_SERVER}" -U "${BW_DB_USERNAME}" -d "${BW_DB_DATABASE}" < "$DB_DUMP"
+                docker run "${PG_ARGS[@]}" < "$DB_DUMP"
             fi
             ;;
-        mysql)
+        mysql|mariadb)
+            cnf_pw="${BW_DB_PASSWORD//\\/\\\\}"
+            cnf_pw="${cnf_pw//\"/\\\"}"
+            printf '[client]\npassword="%s"\n' "$cnf_pw" > "${CRED_DIR}/client.cnf"
+            chmod 600 "${CRED_DIR}/client.cnf"
+            unset cnf_pw
+            MARIADB_ARGS=(--rm -i --user 0:0
+                --network "${NETWORK_NAME}"
+                -v "${CRED_DIR}:/run/bitwarden-credentials:ro"
+                "mariadb:${MARIADB_VERSION}"
+                mariadb --defaults-extra-file=/run/bitwarden-credentials/client.cnf
+                --host="${BW_DB_SERVER}" --port="${BW_DB_PORT:-3306}"
+                --user="${BW_DB_USERNAME}" "${BW_DB_DATABASE}")
             if [[ "$DB_DUMP" == *.gz ]]; then
-                gunzip -c "$DB_DUMP" | docker run --rm -i \
-                    --network "${NETWORK_NAME}" \
-                    mysql:${MYSQL_VERSION:-8.0} \
-                    mysql -h "${BW_DB_SERVER}" -u "${BW_DB_USERNAME}" -p"${BW_DB_PASSWORD}" "${BW_DB_DATABASE}"
+                gunzip -c "$DB_DUMP" | docker run "${MARIADB_ARGS[@]}"
             else
-                docker run --rm -i \
-                    --network "${NETWORK_NAME}" \
-                    mysql:${MYSQL_VERSION:-8.0} \
-                    mysql -h "${BW_DB_SERVER}" -u "${BW_DB_USERNAME}" -p"${BW_DB_PASSWORD}" "${BW_DB_DATABASE}" < "$DB_DUMP"
+                docker run "${MARIADB_ARGS[@]}" < "$DB_DUMP"
             fi
             ;;
         sqlite)
             # SQLite: copy the database file into the data volume
+            db_path="${BW_DB_FILE:-/etc/bitwarden/vault.db}"
+            prefix="/etc/bitwarden/"
+            if [[ "$db_path" != "${prefix}"* ]]; then
+                echo "ERROR: BW_DB_FILE must start with ${prefix} for SQLite restores." >&2
+                exit 1
+            fi
+            db_rel="${db_path#"$prefix"}"
+            if [[ -z "$db_rel" || "$db_rel" == /* || "$db_rel" == */ ||
+                  "$db_rel" == ".." || "$db_rel" == ../* ||
+                  "$db_rel" == */.. || "$db_rel" == */../* ]]; then
+                echo "ERROR: BW_DB_FILE must be a relative file path inside /etc/bitwarden without '..' components." >&2
+                exit 1
+            fi
             docker run --rm \
                 -v "${VOLUME_NAME}":/data \
                 -v "$(dirname "$DB_DUMP")":/backup:ro \
-                alpine cp "/backup/$(basename "$DB_DUMP")" /data/vault.db
+                "$ALPINE_IMAGE" cp "/backup/$(basename "$DB_DUMP")" "/data/${db_rel}"
             ;;
         *)
             echo "WARNING: Unknown database provider '${BW_DB_PROVIDER}', skipping database restore."
