@@ -2,6 +2,35 @@
 
 All notable changes to this Docker Compose configuration are documented here.
 
+## 2026-12-29 — Hardened nginx example and Vaultwarden migration notes
+
+### Added
+
+- **Hardened nginx example** (`nginx/bitwarden-lite.conf.example`): fixes the
+  site-template issues found during the reverse-proxy review. It uses one
+  consistent server name, redirects HTTP with a plain 301, keeps HTTP/2 off by
+  default, sets HSTS only (application security headers are already emitted by
+  Lite's bundled nginx), raises `client_max_body_size` to 505M, maps WebSocket
+  `Connection` upgrades, adds proxy timeouts, disables access logging for
+  notification paths carrying tokens, and blocks external `/admin` access by
+  default. `BW_ENABLE_ADMIN=true` remains required in `.env` for migrations;
+  the nginx block only affects HTTP administration access.
+- **nginx analysis** (`docs/nginx.md`): documents the review of the original
+  snippet and the reasons for each change, including the `X-Frame-Options DENY`
+  conflict with Lite's `SAMEORIGIN`, duplicated headers, missing upload limit,
+  the unnecessary `types` block, and client IP handling via `BW_REAL_IPS`.
+- **Migration guide** (`docs/migration-to-vaultwarden.md`): records the current
+  Bitwarden Lite audit, Vaultwarden parity mapping, network/TLS/nginx
+  differences, data migration limits, cutover using the same port/domain, and
+  rollback procedure.
+
+### Changed
+
+- **README nginx section** now points to the maintained site example and
+  analysis instead of an inline snippet that could drift.
+- No `docker-compose.yml`, `.env.example`, or runtime script behavior changed
+  in this entry.
+
 ## 2026-12-29 — Bitwarden Lite 2026.11.3 upgrade (config 2.0.0)
 
 ### Changed

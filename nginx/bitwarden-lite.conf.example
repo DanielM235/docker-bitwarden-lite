@@ -1,0 +1,101 @@
+# Bitwarden Lite - Hardened nginx reverse proxy example
+# ====================================================
+# Install by copying this file to /etc/nginx/sites-available/bitwarden-lite.conf,
+# then:
+#   1. Replace vault.example.com everywhere with the public hostname.
+#   2. Replace the certificate paths if Certbot/ACME uses another location.
+#   3. Replace 127.0.0.1:8080 with 127.0.0.1:<BW_PORT_HTTP> from .env.
+#   4. Enable the site and run: sudo nginx -t && sudo systemctl reload nginx
+#
+# The container port is bound to 127.0.0.1 by default (BW_BIND_ADDRESS), so the
+# host nginx must run on the same machine. This file is loaded from
+# /etc/nginx/sites-enabled/ (inside nginx's http {} context), which allows the
+# map directive below. Do not paste the map inside a server {} block.
+
+# Use a site-unique variable so the Bitwarden Lite and Vaultwarden examples can
+# coexist in /etc/nginx/sites-enabled/ without a duplicate map error.
+map $http_upgrade $bitwarden_lite_connection_upgrade {
+    default upgrade;
+    ''      "";
+}
+
+# Redirect plain HTTP to HTTPS. If another server block is the default for
+# port 80, keep its catch-all behavior; this block only handles vault.example.com.
+server {
+    listen 80;
+    # listen [::]:80;  # Uncomment when IPv6 is enabled on the host.
+    server_name vault.example.com;
+
+    return 301 https://$host$request_uri;
+}
+
+server {
+    # HTTP/2 is intentionally not enabled here. If you enable it, check that the
+    # host nginx is patched for CVE-2026-123007 / CVE-2026-123633
+    # (>= 1.30.7 or >= 1.31.9) and use the syntax supported by your version.
+    listen 443 ssl;
+    # listen [::]:443 ssl;  # Uncomment when IPv6 is enabled on the host.
+    server_name vault.example.com;
+
+    server_tokens off;
+    ssl_certificate /etc/letsencrypt/live/vault.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/vault.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    # HSTS is set at the TLS edge. Bitwarden Lite's internal nginx already emits
+    # CSP, X-Frame-Options: SAMEORIGIN, X-Content-Type-Options, Referrer-Policy
+    # and X-XSS-Protection. Do not duplicate those headers here: the bundled
+    # Lite nginx owns them per location, and a duplicate X-Frame-Options header
+    # (for example DENY here plus SAMEORIGIN from Lite) breaks WebAuthn/SSO
+    # connector iframes.
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    # Bitwarden Lite accepts uploads up to 505M internally. The default nginx
+    # limit of 1M would reject attachment and Send uploads with 413.
+    client_max_body_size 505M;
+
+    proxy_redirect off;
+    proxy_http_version 1.1;
+
+    # WebSocket upgrade handling for /notifications/hub and
+    # /notifications/anonymous-hub.
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $bitwarden_lite_connection_upgrade;
+
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Port 443;
+
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 600s;
+    proxy_read_timeout 600s;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    # Notification WebSocket URLs carry access_token/token query parameters.
+    # Avoid writing those credentials to the nginx access log.
+    location ~ ^/notifications/(hub|anonymous-hub)$ {
+        access_log off;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    # Keep the external admin UI disabled by default. BW_ENABLE_ADMIN=true is
+    # still required inside the container because the Admin service runs
+    # database migrations. To enable /admin temporarily, replace this block
+    # with an IP/VPN allowlist, for example:
+    #
+    # location ^~ /admin {
+    #     allow 127.0.0.1;
+    #     allow 10.0.0.0/8;
+    #     deny all;
+    #     proxy_pass http://127.0.0.1:8080;
+    # }
+    location ^~ /admin {
+        return 404;
+    }
+}
